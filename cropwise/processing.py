@@ -1,6 +1,6 @@
 from datetime import datetime
 import logging
-from typing import Optional
+from typing import Optional, Union
 from pathlib import Path
 import geopandas as gpd
 from shapely.geometry import LineString
@@ -15,7 +15,7 @@ def build_machine_track_gpkg(
     machine_id: int, 
     dt_from: datetime, 
     dt_to: datetime, 
-    output_gpkg: Path | str, 
+    output_gpkg: Union[Path, str], 
     machine_name: Optional[str] = None
 ) -> bool:
     """

@@ -1,7 +1,7 @@
 # __init__.py
 
 from .client import CropwiseClient
-from .exceptions import CropwiseException, CropwiseAuthException, CropwiseApiException, CropwiseOdometerDuplicateError
+from .exceptions import CropwiseException, CropwiseAuthException, CropwiseApiException, CropwiseOdometerDuplicateError, CropwiseValueError
 
 # Define what is accessible when a user imports via "from cropwise import *"
 __all__ = [
@@ -9,5 +9,6 @@ __all__ = [
     "CropwiseException",
     "CropwiseAuthException",
     "CropwiseApiException",
-    "CropwiseOdometerDuplicateError"
+    "CropwiseOdometerDuplicateError",
+    "CropwiseValueError"
 ]

@@ -37,6 +37,13 @@ RESPONSE_STATUS = {
         'Unprocessable Entity',
         'The request was well-formed but failed due to semantic errors.',
     ),
+    429: (
+        'Too Many Requests',
+        (
+            'Rate limit exceeded. The client automatically retries after the'
+            " delay specified by the server's 'Retry-After' header."
+        ),
+    ),
     503: (
         'Service Unavailable',
         (
@@ -48,6 +55,25 @@ RESPONSE_STATUS = {
 
 # Safe character limit for a single comma-separated list parameter (~200-250 IDs)
 MAX_QUERY_PARAM_LENGTH = 2000
+
+
+def _to_naive_local(series: pd.Series) -> pd.Series:
+    """
+    Parses a datetime-like Series into tz-naive values, preserving the local wall-clock time.
+
+    Handles three cases uniformly:
+      * tz-naive input is returned unchanged;
+      * a single, uniform UTC offset is dropped while keeping the displayed local time;
+      * mixed UTC offsets (which make ``pd.to_datetime`` raise a ValueError) are
+        normalized through UTC before the timezone is dropped.
+    """
+    try:
+        parsed = pd.to_datetime(series)
+    except ValueError:
+        # e.g. "Mixed timezones detected" -> normalize to UTC to obtain a comparable dtype
+        parsed = pd.to_datetime(series, utc=True)
+    return parsed.dt.tz_localize(None)
+
 
 class CropwiseClient:
     def __init__(
@@ -78,11 +104,16 @@ class CropwiseClient:
         self._setup_retry_policy()
 
     def _setup_retry_policy(self):
-        """Configures automatic request retries for connection errors and unstable server states."""
+        """Configures automatic request retries for connection errors, rate limits and unstable server states."""
         retry_strategy = Retry(
             total=5,                          # Maximum 5 retries before failing
             backoff_factor=1,                 # Wait 1s, 2s, 4s, 8s, 16s between retries
-            status_forcelist=[500, 502, 503, 504],  # Specific server error codes to retry
+            # Retry on rate limit (429) and transient server errors
+            status_forcelist=[429, 500, 502, 503, 504],
+            # Never auto-retry POST/PATCH to avoid duplicate mutations; safe idempotent methods only
+            allowed_methods=frozenset({'HEAD', 'GET', 'PUT', 'DELETE', 'OPTIONS', 'TRACE'}),
+            # Honor the server-provided 'Retry-After' delay (critical for 429 and 503)
+            respect_retry_after_header=True,
             raise_on_status=False             # Allow manual status check in _check_response
         )
         adapter = HTTPAdapter(max_retries=retry_strategy)
@@ -122,6 +153,25 @@ class CropwiseClient:
         except requests.RequestException as e:
             raise CropwiseApiException(f"Network error during authentication process: {e}")
 
+    def _reauth_if_possible(self) -> bool:
+        """
+        Attempts to refresh the session token using stored credentials after an HTTP 401.
+
+        Returns True if a fresh token was obtained, False if no credentials are available
+        (e.g. the client was created with a permanent token only).
+        Raises CropwiseAuthException if re-authentication is attempted but fails.
+        """
+        if not (self._email and self._password):
+            return False
+
+        logger.warning(
+            "Received HTTP 401 (Unauthorized). Refreshing token via stored credentials..."
+        )
+        # Drop the stale token and request a new one
+        self._token = None
+        self._token = self._authenticate()
+        return True
+
     def _get_headers(self) -> Dict[str, str]:
         """Generates required HTTP headers for authorized API requests."""
         return {
@@ -148,9 +198,14 @@ class CropwiseClient:
         raise CropwiseApiException(err_msg)
 
     def _get_page(self, endpoint: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Performs a low-level HTTP GET request for a single data page."""
+        """Performs a low-level HTTP GET request for a single data page, refreshing the token on 401."""
         url = f'{self.server_url}/{endpoint}'
         response = self.session.get(url, headers=self._get_headers(), params=params, timeout=30)
+
+        # Transparently refresh an expired token and retry the request once
+        if response.status_code == 401 and self._reauth_if_possible():
+            response = self.session.get(url, headers=self._get_headers(), params=params, timeout=30)
+
         self._check_response(response)
         return response.json()
 
@@ -329,6 +384,18 @@ class CropwiseClient:
             json=data,
             timeout=30
         )
+
+        # Transparently refresh an expired token and retry the mutation once.
+        # Safe because an unauthorized request was never processed by the server.
+        if response.status_code == 401 and self._reauth_if_possible():
+            response = self.session.request(
+                method=method.upper(),
+                url=url,
+                headers=self._get_headers(),
+                json=data,
+                timeout=30
+            )
+
         self._check_response(response)
         return response.json() if response.status_code != 204 else {}
 
@@ -714,9 +781,15 @@ class CropwiseClient:
 
         # Scenario 1: Precise datetime range query (Handles shifts like 20:00 to 08:00)
         if date_from and date_to:
-            # Keep full datetime precision for later filtering
+            # Keep full datetime precision for later filtering, then normalize both
+            # boundaries to tz-naive wall-clock time so they stay comparable with
+            # the tz-naive 'local_time' column regardless of caller-provided tzinfo.
             ts_from = pd.to_datetime(date_from)
             ts_to = pd.to_datetime(date_to)
+            if ts_from.tzinfo is not None:
+                ts_from = ts_from.tz_localize(None)
+            if ts_to.tzinfo is not None:
+                ts_to = ts_to.tz_localize(None)
             
             if ts_from > ts_to:
                 raise ValueError("'date_from' cannot be later than 'date_to'.")
@@ -744,7 +817,7 @@ class CropwiseClient:
             
             # Temporary standardizations needed before filtering by time
             if 'time' in df.columns:
-                df['local_time'] = pd.to_datetime(df['time']).dt.tz_localize(None)
+                df['local_time'] = _to_naive_local(df['time'])
                 # CRITICAL STEP: Crop precise shift boundaries inside Python
                 df = df[(df['local_time'] >= ts_from) & (df['local_time'] <= ts_to)]
 
@@ -755,7 +828,7 @@ class CropwiseClient:
             data = self._get_all_pages('gps_logger_data_items', filter_params=filters)
             df = self._to_dataframe(data, filters)
             if not df.empty and 'time' in df.columns:
-                df['local_time'] = pd.to_datetime(df['time']).dt.tz_localize(None)
+                df['local_time'] = _to_naive_local(df['time'])
 
         # Final Post-processing and GIS optimization
         if not df.empty:
